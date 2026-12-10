@@ -696,7 +696,7 @@ class SlackBinaryAttachmentTests(unittest.TestCase):
             home = Path(raw_dir)
             with patch.object(slack_socket_agent, "App", return_value=fake_app) as app_cls, patch.dict(
                 os.environ,
-                {"SLACK_BOT_TOKEN": "xoxb-test", "OPENTAG_HOME": str(home)},
+                {"SLACK_BOT_TOKEN": "xoxb-test", "TAG_INSTANCE_HOME": str(home)},
                 clear=True,
             ):
                 slack_socket_agent.create_app("codex", 60, set())
@@ -716,7 +716,7 @@ class SlackBinaryAttachmentTests(unittest.TestCase):
                 os.environ,
                 {
                     "SLACK_BOT_TOKEN": "xoxb-test",
-                    "OPENTAG_HOME": str(home),
+                    "TAG_INSTANCE_HOME": str(home),
                     "SLACK_ENTERPRISE_ID": "E123",
                     "SLACK_TEAM_ID": "T123",
                 },
