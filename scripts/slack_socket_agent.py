@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import http.client
 import json
 import mimetypes
 import os
@@ -565,6 +566,15 @@ def is_text_file(file: dict[str, Any]) -> bool:
     return mime_type.startswith("text/") or mime_type in TEXT_FILE_MIME_TYPES or file_type in TEXT_FILE_TYPES
 
 
+TRANSIENT_HTTP_READ_ERRORS = (
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+)
+HTTP_READ_MAX_ATTEMPTS = 3
+HTTP_READ_RETRY_DELAY_SECONDS = 0.25
+
+
 def download_file_bytes(
     url: str,
     token: str,
@@ -574,19 +584,26 @@ def download_file_bytes(
 ) -> bytes:
     """Download one private Slack file while enforcing the attachment size limit."""
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-    chunks: list[bytes] = []
-    total = 0
-    with urllib.request.urlopen(request, timeout=30) as response:
-        if expected_content_prefix:
-            content_type = response.headers.get_content_type()
-            if content_type and not content_type.startswith(expected_content_prefix):
-                raise ValueError(f"Slack returned {content_type}, not {expected_content_prefix.rstrip('/')}")
-        while chunk := response.read(1024 * 1024):
-            total += len(chunk)
-            if total > MAX_ATTACHMENT_BYTES:
-                raise AttachmentLimitError.for_file(attachment_label)
-            chunks.append(chunk)
-    return b"".join(chunks)
+    for attempt in range(1, HTTP_READ_MAX_ATTEMPTS + 1):
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                if expected_content_prefix:
+                    content_type = response.headers.get_content_type()
+                    if content_type and not content_type.startswith(expected_content_prefix):
+                        raise ValueError(f"Slack returned {content_type}, not {expected_content_prefix.rstrip('/')}")
+                while chunk := response.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > MAX_ATTACHMENT_BYTES:
+                        raise AttachmentLimitError.for_file(attachment_label)
+                    chunks.append(chunk)
+            return b"".join(chunks)
+        except TRANSIENT_HTTP_READ_ERRORS:
+            if attempt >= HTTP_READ_MAX_ATTEMPTS:
+                raise
+            time.sleep(HTTP_READ_RETRY_DELAY_SECONDS * attempt)
+    raise AssertionError("unreachable")
 
 
 def download_thread_images(
@@ -631,7 +648,7 @@ def download_thread_images(
             except AttachmentLimitError:
                 target.unlink(missing_ok=True)
                 raise
-            except (OSError, urllib.error.URLError, ValueError) as exc:
+            except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
                 target.unlink(missing_ok=True)
                 lines.append(f"[Could not retrieve Slack image {name}: {exc}]")
     return lines
@@ -683,7 +700,7 @@ def download_thread_text_files(
                     lines.append(f"[Slack text attachment was empty: {name}]")
             except AttachmentLimitError:
                 raise
-            except (OSError, UnicodeError, urllib.error.URLError, ValueError) as exc:
+            except (OSError, UnicodeError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
                 lines.append(f"[Could not retrieve Slack text attachment {name}: {exc}]")
     return lines
 
@@ -724,7 +741,7 @@ def download_thread_binary_files(
             except AttachmentLimitError:
                 target.unlink(missing_ok=True)
                 raise
-            except (OSError, urllib.error.URLError, ValueError) as exc:
+            except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
                 target.unlink(missing_ok=True)
                 lines.append(f"[Could not retrieve Slack file {name}: {exc}]")
     return lines
@@ -949,7 +966,14 @@ def build_thread_texts(
             kwargs.update(latest=request["ts"], inclusive=True)
         if cursor:
             kwargs["cursor"] = cursor
-        response = client.conversations_replies(**kwargs)
+        for attempt in range(1, HTTP_READ_MAX_ATTEMPTS + 1):
+            try:
+                response = client.conversations_replies(**kwargs)
+                break
+            except TRANSIENT_HTTP_READ_ERRORS:
+                if attempt >= HTTP_READ_MAX_ATTEMPTS:
+                    raise
+                time.sleep(HTTP_READ_RETRY_DELAY_SECONDS * attempt)
         messages.extend(response.get("messages", []))
         cursor = (response.get("response_metadata") or {}).get("next_cursor", "")
         if not cursor:

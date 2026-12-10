@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 from contextlib import redirect_stdout
@@ -509,6 +510,80 @@ class SlackBinaryAttachmentTests(unittest.TestCase):
                 slack_socket_agent.build_thread_text(
                     client, "C123", "1.23", Path(raw_dir)
                 )
+
+    def test_download_file_bytes_retries_incomplete_read_and_succeeds(self) -> None:
+        class TruncatedResponse(FakeResponse):
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"partial", 445845)
+
+        with patch(
+            "scripts.slack_socket_agent.urllib.request.urlopen",
+            side_effect=[TruncatedResponse(b""), FakeResponse(b"complete")],
+        ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep:
+            data = slack_socket_agent.download_file_bytes(
+                "https://files.slack.com/F1", "xoxb-test", attachment_label="file.bin"
+            )
+        self.assertEqual(data, b"complete")
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once()
+
+    def test_download_thread_attachments_handle_persistent_incomplete_read(self) -> None:
+        error = http.client.IncompleteRead(b"partial", 445845)
+        messages = [{"files": [
+            {
+                "id": "FIMG",
+                "name": "photo.png",
+                "mimetype": "image/png",
+                "url_private_download": "https://files.slack.com/FIMG",
+            },
+            {
+                "id": "FTXT",
+                "name": "notes.txt",
+                "mimetype": "text/plain",
+                "url_private_download": "https://files.slack.com/FTXT",
+            },
+            {
+                "id": "FBIN",
+                "name": "report.pdf",
+                "mimetype": "application/pdf",
+                "url_private_download": "https://files.slack.com/FBIN",
+            },
+        ]}]
+        with tempfile.TemporaryDirectory() as raw_dir, patch(
+            "scripts.slack_socket_agent.download_file_bytes",
+            side_effect=error,
+        ), patch.dict(os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False):
+            directory = Path(raw_dir)
+            image_lines = slack_socket_agent.download_thread_images(messages, directory)
+            text_lines = slack_socket_agent.download_thread_text_files(messages, attachment_dir=directory)
+            binary_lines = slack_socket_agent.download_thread_binary_files(messages, directory)
+            self.assertEqual(list(directory.iterdir()), [])
+
+        self.assertEqual(len(image_lines), 1)
+        self.assertIn("Could not retrieve Slack image photo-FIMG.png", image_lines[0])
+        self.assertIn("IncompleteRead", image_lines[0])
+        self.assertEqual(len(text_lines), 1)
+        self.assertIn("Could not retrieve Slack text attachment notes.txt", text_lines[0])
+        self.assertIn("IncompleteRead", text_lines[0])
+        self.assertEqual(len(binary_lines), 1)
+        self.assertIn("Could not retrieve Slack file report-FBIN.pdf", binary_lines[0])
+        self.assertIn("IncompleteRead", binary_lines[0])
+
+    def test_build_thread_texts_retries_incomplete_read_on_conversations_replies(self) -> None:
+        client = MagicMock()
+        client.conversations_replies.side_effect = [
+            http.client.IncompleteRead(b"partial", 445845),
+            {"messages": [{"ts": "1.0", "user": "U1", "text": "hello"}]},
+        ]
+        with tempfile.TemporaryDirectory() as raw_dir, patch(
+            "scripts.slack_socket_agent.time.sleep"
+        ) as sleep, patch.dict(os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False):
+            thread_text = slack_socket_agent.build_thread_text(
+                client, "C123", "1.0", Path(raw_dir)
+            )
+        self.assertIn("U1: hello", thread_text)
+        self.assertEqual(client.conversations_replies.call_count, 2)
+        sleep.assert_called_once()
 
 
 class RequestAttachmentSelectionTests(unittest.TestCase):
