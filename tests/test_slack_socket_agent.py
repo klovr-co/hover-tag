@@ -96,8 +96,13 @@ class LiveSummaryTests(unittest.TestCase):
 
 
 class FakeResponse:
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, *, content_type: str = "") -> None:
+        from email.message import Message
+
         self.body = body
+        self.headers = Message()
+        if content_type:
+            self.headers["Content-Type"] = content_type
 
     def __enter__(self) -> "FakeResponse":
         return self
@@ -511,21 +516,84 @@ class SlackBinaryAttachmentTests(unittest.TestCase):
                     client, "C123", "1.23", Path(raw_dir)
                 )
 
-    def test_download_file_bytes_retries_incomplete_read_and_succeeds(self) -> None:
+    def test_download_file_bytes_retries_transient_read_errors_and_succeeds(self) -> None:
+        errors = [
+            http.client.IncompleteRead(b"partial", 445845),
+            http.client.RemoteDisconnected("closed"),
+            ConnectionResetError("reset"),
+        ]
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                class FailingResponse(FakeResponse):
+                    def read(self, size: int = -1, err: Exception = error) -> bytes:
+                        raise err
+
+                with patch(
+                    "scripts.slack_socket_agent.urllib.request.urlopen",
+                    side_effect=[FailingResponse(b""), FakeResponse(b"complete")],
+                ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep:
+                    data = slack_socket_agent.download_file_bytes(
+                        "https://files.slack.com/F1", "xoxb-test", attachment_label="file.bin"
+                    )
+                self.assertEqual(data, b"complete")
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_called_once()
+
+    def test_download_file_bytes_does_not_retry_limit_or_content_type_errors(self) -> None:
+        with patch.object(slack_socket_agent, "MAX_ATTACHMENT_BYTES", 4), patch(
+            "scripts.slack_socket_agent.urllib.request.urlopen",
+            return_value=FakeResponse(b"12345"),
+        ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep:
+            with self.assertRaises(slack_socket_agent.AttachmentLimitError):
+                slack_socket_agent.download_file_bytes(
+                    "https://files.slack.com/F1", "xoxb-test", attachment_label="big.bin"
+                )
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+        with patch(
+            "scripts.slack_socket_agent.urllib.request.urlopen",
+            return_value=FakeResponse(b"<html></html>", content_type="text/html"),
+        ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep:
+            with self.assertRaises(ValueError):
+                slack_socket_agent.download_file_bytes(
+                    "https://files.slack.com/F1",
+                    "xoxb-test",
+                    expected_content_prefix="image/",
+                    attachment_label="photo.png",
+                )
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_download_thread_images_retries_three_times_then_degrades_on_incomplete_read(self) -> None:
         class TruncatedResponse(FakeResponse):
             def read(self, size: int = -1) -> bytes:
                 raise http.client.IncompleteRead(b"partial", 445845)
 
-        with patch(
+        messages = [{"files": [{
+            "id": "FIMG",
+            "name": "photo.png",
+            "mimetype": "image/png",
+            "url_private_download": "https://files.slack.com/FIMG",
+        }]}]
+        with tempfile.TemporaryDirectory() as raw_dir, patch(
             "scripts.slack_socket_agent.urllib.request.urlopen",
-            side_effect=[TruncatedResponse(b""), FakeResponse(b"complete")],
-        ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep:
-            data = slack_socket_agent.download_file_bytes(
-                "https://files.slack.com/F1", "xoxb-test", attachment_label="file.bin"
-            )
-        self.assertEqual(data, b"complete")
-        self.assertEqual(urlopen.call_count, 2)
-        sleep.assert_called_once()
+            side_effect=[
+                TruncatedResponse(b"", content_type="image/png"),
+                TruncatedResponse(b"", content_type="image/png"),
+                TruncatedResponse(b"", content_type="image/png"),
+            ],
+        ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep, patch.dict(
+            os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False
+        ):
+            directory = Path(raw_dir)
+            lines = slack_socket_agent.download_thread_images(messages, directory)
+            self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Could not retrieve Slack image photo-FIMG.png", lines[0])
+        self.assertIn("IncompleteRead", lines[0])
 
     def test_download_thread_attachments_handle_persistent_incomplete_read(self) -> None:
         error = http.client.IncompleteRead(b"partial", 445845)
@@ -569,21 +637,35 @@ class SlackBinaryAttachmentTests(unittest.TestCase):
         self.assertIn("Could not retrieve Slack file report-FBIN.pdf", binary_lines[0])
         self.assertIn("IncompleteRead", binary_lines[0])
 
-    def test_build_thread_texts_retries_incomplete_read_on_conversations_replies(self) -> None:
-        client = MagicMock()
-        client.conversations_replies.side_effect = [
-            http.client.IncompleteRead(b"partial", 445845),
-            {"messages": [{"ts": "1.0", "user": "U1", "text": "hello"}]},
-        ]
+    def test_slack_web_client_retries_incomplete_read_via_retry_handlers(self) -> None:
+        class TruncatedSlackResponse(FakeResponse):
+            code = 200
+
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"partial", 445845)
+
+        class OkSlackResponse(FakeResponse):
+            code = 200
+
+        body = json.dumps({"ok": True, "messages": [{"ts": "1.0", "user": "U1", "text": "hello"}]}).encode()
+        client = slack_socket_agent.WebClient(
+            token="xoxb-test",
+            retry_handlers=slack_socket_agent.slack_retry_handlers(),
+        )
         with tempfile.TemporaryDirectory() as raw_dir, patch(
-            "scripts.slack_socket_agent.time.sleep"
-        ) as sleep, patch.dict(os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False):
+            "slack_sdk.web.base_client.urlopen",
+            side_effect=[
+                TruncatedSlackResponse(b"", content_type="application/json"),
+                OkSlackResponse(body, content_type="application/json"),
+            ],
+        ) as urlopen, patch("time.sleep"), patch.dict(
+            os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False
+        ):
             thread_text = slack_socket_agent.build_thread_text(
                 client, "C123", "1.0", Path(raw_dir)
             )
         self.assertIn("U1: hello", thread_text)
-        self.assertEqual(client.conversations_replies.call_count, 2)
-        sleep.assert_called_once()
+        self.assertEqual(urlopen.call_count, 2)
 
 
 class RequestAttachmentSelectionTests(unittest.TestCase):

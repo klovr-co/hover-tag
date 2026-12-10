@@ -31,6 +31,8 @@ from slack_bolt import App
 from slack_bolt.response import BoltResponse
 from slack_bolt.authorization import AuthorizeResult
 from slack_sdk import WebClient
+from slack_sdk.http_retry import default_retry_handlers
+from slack_sdk.http_retry.builtin_handlers import ConnectionErrorRetryHandler
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 try:
@@ -575,6 +577,17 @@ HTTP_READ_MAX_ATTEMPTS = 3
 HTTP_READ_RETRY_DELAY_SECONDS = 0.25
 
 
+def slack_retry_handlers() -> list[Any]:
+    """Extend slack_sdk's defaults so truncated HTTP responses also retry."""
+    return [
+        *default_retry_handlers(),
+        ConnectionErrorRetryHandler(
+            max_retry_count=HTTP_READ_MAX_ATTEMPTS - 1,
+            error_types=[http.client.IncompleteRead],
+        ),
+    ]
+
+
 def download_file_bytes(
     url: str,
     token: str,
@@ -966,14 +979,7 @@ def build_thread_texts(
             kwargs.update(latest=request["ts"], inclusive=True)
         if cursor:
             kwargs["cursor"] = cursor
-        for attempt in range(1, HTTP_READ_MAX_ATTEMPTS + 1):
-            try:
-                response = client.conversations_replies(**kwargs)
-                break
-            except TRANSIENT_HTTP_READ_ERRORS:
-                if attempt >= HTTP_READ_MAX_ATTEMPTS:
-                    raise
-                time.sleep(HTTP_READ_RETRY_DELAY_SECONDS * attempt)
+        response = client.conversations_replies(**kwargs)
         messages.extend(response.get("messages", []))
         cursor = (response.get("response_metadata") or {}).get("next_cursor", "")
         if not cursor:
@@ -3761,10 +3767,11 @@ def create_app(
             return AuthorizeResult(enterprise_id=selected_enterprise, team_id=selected_team,
                 bot_token=token, bot_id=identity.get("bot_id"), bot_user_id=identity.get("user_id"))
 
-        app = App(client=WebClient(token=token, team_id=selected_team),
+        app = App(client=WebClient(token=token, team_id=selected_team, retry_handlers=slack_retry_handlers()),
                   authorize=authorize, before_authorize=workspace_boundary)
     else:
-        app = App(token=token, before_authorize=workspace_boundary)
+        app = App(client=WebClient(token=token, retry_handlers=slack_retry_handlers()),
+                  before_authorize=workspace_boundary)
     report_store = report_store or default_report_store()
     activity_store = activity_store or ActivityStore()
     if peers is None:

@@ -90,8 +90,6 @@ def download(file_id: str, attachments_dir: Path) -> dict:
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or parts.hostname not in SLACK_FILE_HOSTS:
         raise RuntimeError("Slack did not return a downloadable file URL.")
-    data = b""
-    total = 0
     for attempt in range(1, HTTP_READ_MAX_ATTEMPTS + 1):
         chunks: list[bytes] = []
         total = 0
@@ -102,16 +100,15 @@ def download(file_id: str, attachments_dir: Path) -> dict:
                     if total > MAX_FILE_BYTES:
                         raise RuntimeError("This file exceeds Tag's 15 MB attachment limit.")
                     chunks.append(chunk)
-            data = b"".join(chunks)
-            break
+            target = attachments_dir / safe_name(file, file_id)
+            target.write_bytes(b"".join(chunks))
+            return {"id": file_id, "name": file.get("name"), "mimetype": file.get("mimetype"),
+                    "path": str(target), "bytes": total}
         except TRANSIENT_HTTP_READ_ERRORS:
             if attempt >= HTTP_READ_MAX_ATTEMPTS:
                 raise
             time.sleep(HTTP_READ_RETRY_DELAY_SECONDS * attempt)
-    target = attachments_dir / safe_name(file, file_id)
-    target.write_bytes(data)
-    return {"id": file_id, "name": file.get("name"), "mimetype": file.get("mimetype"),
-            "path": str(target), "bytes": total}
+    raise AssertionError("unreachable")
 
 
 def main() -> int:
