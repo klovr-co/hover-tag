@@ -577,14 +577,45 @@ HTTP_READ_MAX_ATTEMPTS = 3
 HTTP_READ_RETRY_DELAY_SECONDS = 0.25
 
 
+READ_ONLY_SLACK_METHODS = frozenset({
+    "auth.test",
+    "bots.info",
+    "conversations.history",
+    "conversations.info",
+    "conversations.replies",
+    "files.info",
+    "users.info",
+})
+
+
+class _ReadOnlyIncompleteReadRetryHandler(ConnectionErrorRetryHandler):
+    """Retry IncompleteRead only on idempotent read-only Slack API methods."""
+
+    def __init__(self, max_retry_count: int = HTTP_READ_MAX_ATTEMPTS - 1) -> None:
+        super().__init__(
+            max_retry_count=max_retry_count,
+            error_types=[http.client.IncompleteRead],
+        )
+
+    def _can_retry(
+        self,
+        *,
+        state: Any,
+        request: Any,
+        response: Any = None,
+        error: Exception | None = None,
+    ) -> bool:
+        method = urllib.parse.urlsplit(getattr(request, "url", "")).path.rsplit("/", 1)[-1]
+        if method not in READ_ONLY_SLACK_METHODS:
+            return False
+        return super()._can_retry(state=state, request=request, response=response, error=error)
+
+
 def slack_retry_handlers() -> list[Any]:
-    """Extend slack_sdk's defaults so truncated HTTP responses also retry."""
+    """Extend slack_sdk's defaults so truncated read-only HTTP responses also retry."""
     return [
         *default_retry_handlers(),
-        ConnectionErrorRetryHandler(
-            max_retry_count=HTTP_READ_MAX_ATTEMPTS - 1,
-            error_types=[http.client.IncompleteRead],
-        ),
+        _ReadOnlyIncompleteReadRetryHandler(max_retry_count=HTTP_READ_MAX_ATTEMPTS - 1),
     ]
 
 

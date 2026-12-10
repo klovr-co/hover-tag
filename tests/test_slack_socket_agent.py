@@ -667,6 +667,70 @@ class SlackBinaryAttachmentTests(unittest.TestCase):
         self.assertIn("U1: hello", thread_text)
         self.assertEqual(urlopen.call_count, 2)
 
+        with tempfile.TemporaryDirectory() as raw_dir, patch(
+            "slack_sdk.web.base_client.urlopen",
+            side_effect=[
+                TruncatedSlackResponse(b"", content_type="application/json"),
+                TruncatedSlackResponse(b"", content_type="application/json"),
+                TruncatedSlackResponse(b"", content_type="application/json"),
+            ],
+        ) as urlopen, patch("time.sleep"), patch.dict(
+            os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False
+        ):
+            with self.assertRaises(http.client.IncompleteRead):
+                slack_socket_agent.build_thread_text(client, "C123", "1.0", Path(raw_dir))
+        self.assertEqual(urlopen.call_count, 3)
+
+        with patch(
+            "slack_sdk.web.base_client.urlopen",
+            side_effect=[TruncatedSlackResponse(b"", content_type="application/json")],
+        ) as urlopen, patch("time.sleep") as sleep:
+            with self.assertRaises(http.client.IncompleteRead):
+                client.chat_postMessage(channel="C123", text="hi")
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_create_app_installs_incomplete_read_retry_handler(self) -> None:
+        fake_app = FakeApp()
+        with tempfile.TemporaryDirectory() as raw_dir:
+            home = Path(raw_dir)
+            with patch.object(slack_socket_agent, "App", return_value=fake_app) as app_cls, patch.dict(
+                os.environ,
+                {"SLACK_BOT_TOKEN": "xoxb-test", "OPENTAG_HOME": str(home)},
+                clear=True,
+            ):
+                slack_socket_agent.create_app("codex", 60, set())
+            client = app_cls.call_args.kwargs["client"]
+            self.assertTrue(
+                any(
+                    isinstance(handler, slack_socket_agent._ReadOnlyIncompleteReadRetryHandler)
+                    for handler in client.retry_handlers
+                )
+            )
+
+            with patch.object(slack_socket_agent, "App", return_value=fake_app) as app_cls, patch.object(
+                slack_socket_agent.slack_identity,
+                "validate",
+                return_value={"bot_id": "B1", "user_id": "U1"},
+            ), patch.dict(
+                os.environ,
+                {
+                    "SLACK_BOT_TOKEN": "xoxb-test",
+                    "OPENTAG_HOME": str(home),
+                    "SLACK_ENTERPRISE_ID": "E123",
+                    "SLACK_TEAM_ID": "T123",
+                },
+                clear=True,
+            ):
+                slack_socket_agent.create_app("codex", 60, set())
+            enterprise_client = app_cls.call_args.kwargs["client"]
+            self.assertTrue(
+                any(
+                    isinstance(handler, slack_socket_agent._ReadOnlyIncompleteReadRetryHandler)
+                    for handler in enterprise_client.retry_handlers
+                )
+            )
+
 
 class RequestAttachmentSelectionTests(unittest.TestCase):
     def file(self, index, name=None):
