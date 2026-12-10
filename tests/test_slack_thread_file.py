@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -78,6 +80,39 @@ class SlackThreadFileTests(unittest.TestCase):
     def test_rejects_invalid_file_id(self) -> None:
         with tempfile.TemporaryDirectory() as raw, self.assertRaises(ValueError):
             slack_thread_file.download("../etc", Path(raw))
+
+    def test_retries_incomplete_read_during_download(self) -> None:
+        class TruncatedResponse(FakeResponse):
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"part", 445845)
+
+        with tempfile.TemporaryDirectory() as raw, patch.dict(os.environ, ENV), patch(
+            "scripts.slack_thread_file._OPENER.open",
+            side_effect=[info(), TruncatedResponse(b""), FakeResponse(b"png")],
+        ) as opener, patch("scripts.slack_thread_file.time.sleep") as sleep:
+            entry = slack_thread_file.download("F1ABC", Path(raw))
+            self.assertEqual(Path(entry["path"]).read_bytes(), b"png")
+        self.assertEqual(opener.call_count, 3)
+        sleep.assert_called_once()
+
+    def test_main_reports_persistent_incomplete_read_as_json_error(self) -> None:
+        class TruncatedResponse(FakeResponse):
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"part", 445845)
+
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as raw, patch.dict(os.environ, ENV), patch(
+            "scripts.slack_thread_file._OPENER.open",
+            side_effect=[info(), TruncatedResponse(b""), TruncatedResponse(b""), TruncatedResponse(b"")],
+        ), patch("scripts.slack_thread_file.time.sleep"), patch(
+            "sys.argv", ["slack_thread_file.py", "--file-id", "F1ABC", "--attachments-dir", raw]
+        ), redirect_stdout(stdout):
+            code = slack_thread_file.main()
+        self.assertEqual(code, 1)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(len(payload), 1)
+        self.assertFalse(payload[0]["ok"])
+        self.assertIn("IncompleteRead", payload[0]["error"])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 from contextlib import redirect_stdout
@@ -95,8 +96,13 @@ class LiveSummaryTests(unittest.TestCase):
 
 
 class FakeResponse:
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, *, content_type: str = "") -> None:
+        from email.message import Message
+
         self.body = body
+        self.headers = Message()
+        if content_type:
+            self.headers["Content-Type"] = content_type
 
     def __enter__(self) -> "FakeResponse":
         return self
@@ -509,6 +515,221 @@ class SlackBinaryAttachmentTests(unittest.TestCase):
                 slack_socket_agent.build_thread_text(
                     client, "C123", "1.23", Path(raw_dir)
                 )
+
+    def test_download_file_bytes_retries_transient_read_errors_and_succeeds(self) -> None:
+        errors = [
+            http.client.IncompleteRead(b"partial", 445845),
+            http.client.RemoteDisconnected("closed"),
+            ConnectionResetError("reset"),
+        ]
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                class FailingResponse(FakeResponse):
+                    def read(self, size: int = -1, err: Exception = error) -> bytes:
+                        raise err
+
+                with patch(
+                    "scripts.slack_socket_agent.urllib.request.urlopen",
+                    side_effect=[FailingResponse(b""), FakeResponse(b"complete")],
+                ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep:
+                    data = slack_socket_agent.download_file_bytes(
+                        "https://files.slack.com/F1", "xoxb-test", attachment_label="file.bin"
+                    )
+                self.assertEqual(data, b"complete")
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_called_once()
+
+    def test_download_file_bytes_does_not_retry_limit_or_content_type_errors(self) -> None:
+        with patch.object(slack_socket_agent, "MAX_ATTACHMENT_BYTES", 4), patch(
+            "scripts.slack_socket_agent.urllib.request.urlopen",
+            return_value=FakeResponse(b"12345"),
+        ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep:
+            with self.assertRaises(slack_socket_agent.AttachmentLimitError):
+                slack_socket_agent.download_file_bytes(
+                    "https://files.slack.com/F1", "xoxb-test", attachment_label="big.bin"
+                )
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+        with patch(
+            "scripts.slack_socket_agent.urllib.request.urlopen",
+            return_value=FakeResponse(b"<html></html>", content_type="text/html"),
+        ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep:
+            with self.assertRaises(ValueError):
+                slack_socket_agent.download_file_bytes(
+                    "https://files.slack.com/F1",
+                    "xoxb-test",
+                    expected_content_prefix="image/",
+                    attachment_label="photo.png",
+                )
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_download_thread_images_retries_three_times_then_degrades_on_incomplete_read(self) -> None:
+        class TruncatedResponse(FakeResponse):
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"partial", 445845)
+
+        messages = [{"files": [{
+            "id": "FIMG",
+            "name": "photo.png",
+            "mimetype": "image/png",
+            "url_private_download": "https://files.slack.com/FIMG",
+        }]}]
+        with tempfile.TemporaryDirectory() as raw_dir, patch(
+            "scripts.slack_socket_agent.urllib.request.urlopen",
+            side_effect=[
+                TruncatedResponse(b"", content_type="image/png"),
+                TruncatedResponse(b"", content_type="image/png"),
+                TruncatedResponse(b"", content_type="image/png"),
+            ],
+        ) as urlopen, patch("scripts.slack_socket_agent.time.sleep") as sleep, patch.dict(
+            os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False
+        ):
+            directory = Path(raw_dir)
+            lines = slack_socket_agent.download_thread_images(messages, directory)
+            self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Could not retrieve Slack image photo-FIMG.png", lines[0])
+        self.assertIn("IncompleteRead", lines[0])
+
+    def test_download_thread_attachments_handle_persistent_incomplete_read(self) -> None:
+        error = http.client.IncompleteRead(b"partial", 445845)
+        messages = [{"files": [
+            {
+                "id": "FIMG",
+                "name": "photo.png",
+                "mimetype": "image/png",
+                "url_private_download": "https://files.slack.com/FIMG",
+            },
+            {
+                "id": "FTXT",
+                "name": "notes.txt",
+                "mimetype": "text/plain",
+                "url_private_download": "https://files.slack.com/FTXT",
+            },
+            {
+                "id": "FBIN",
+                "name": "report.pdf",
+                "mimetype": "application/pdf",
+                "url_private_download": "https://files.slack.com/FBIN",
+            },
+        ]}]
+        with tempfile.TemporaryDirectory() as raw_dir, patch(
+            "scripts.slack_socket_agent.download_file_bytes",
+            side_effect=error,
+        ), patch.dict(os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False):
+            directory = Path(raw_dir)
+            image_lines = slack_socket_agent.download_thread_images(messages, directory)
+            text_lines = slack_socket_agent.download_thread_text_files(messages, attachment_dir=directory)
+            binary_lines = slack_socket_agent.download_thread_binary_files(messages, directory)
+            self.assertEqual(list(directory.iterdir()), [])
+
+        self.assertEqual(len(image_lines), 1)
+        self.assertIn("Could not retrieve Slack image photo-FIMG.png", image_lines[0])
+        self.assertIn("IncompleteRead", image_lines[0])
+        self.assertEqual(len(text_lines), 1)
+        self.assertIn("Could not retrieve Slack text attachment notes.txt", text_lines[0])
+        self.assertIn("IncompleteRead", text_lines[0])
+        self.assertEqual(len(binary_lines), 1)
+        self.assertIn("Could not retrieve Slack file report-FBIN.pdf", binary_lines[0])
+        self.assertIn("IncompleteRead", binary_lines[0])
+
+    def test_slack_web_client_retries_incomplete_read_via_retry_handlers(self) -> None:
+        class TruncatedSlackResponse(FakeResponse):
+            code = 200
+
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"partial", 445845)
+
+        class OkSlackResponse(FakeResponse):
+            code = 200
+
+        body = json.dumps({"ok": True, "messages": [{"ts": "1.0", "user": "U1", "text": "hello"}]}).encode()
+        client = slack_socket_agent.WebClient(
+            token="xoxb-test",
+            retry_handlers=slack_socket_agent.slack_retry_handlers(),
+        )
+        with tempfile.TemporaryDirectory() as raw_dir, patch(
+            "slack_sdk.web.base_client.urlopen",
+            side_effect=[
+                TruncatedSlackResponse(b"", content_type="application/json"),
+                OkSlackResponse(body, content_type="application/json"),
+            ],
+        ) as urlopen, patch("time.sleep"), patch.dict(
+            os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False
+        ):
+            thread_text = slack_socket_agent.build_thread_text(
+                client, "C123", "1.0", Path(raw_dir)
+            )
+        self.assertIn("U1: hello", thread_text)
+        self.assertEqual(urlopen.call_count, 2)
+
+        with tempfile.TemporaryDirectory() as raw_dir, patch(
+            "slack_sdk.web.base_client.urlopen",
+            side_effect=[
+                TruncatedSlackResponse(b"", content_type="application/json"),
+                TruncatedSlackResponse(b"", content_type="application/json"),
+                TruncatedSlackResponse(b"", content_type="application/json"),
+            ],
+        ) as urlopen, patch("time.sleep"), patch.dict(
+            os.environ, {"SLACK_BOT_TOKEN": "xoxb-test"}, clear=False
+        ):
+            with self.assertRaises(http.client.IncompleteRead):
+                slack_socket_agent.build_thread_text(client, "C123", "1.0", Path(raw_dir))
+        self.assertEqual(urlopen.call_count, 3)
+
+        with patch(
+            "slack_sdk.web.base_client.urlopen",
+            side_effect=[TruncatedSlackResponse(b"", content_type="application/json")],
+        ) as urlopen, patch("time.sleep") as sleep:
+            with self.assertRaises(http.client.IncompleteRead):
+                client.chat_postMessage(channel="C123", text="hi")
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_create_app_installs_incomplete_read_retry_handler(self) -> None:
+        fake_app = FakeApp()
+        with tempfile.TemporaryDirectory() as raw_dir:
+            home = Path(raw_dir)
+            with patch.object(slack_socket_agent, "App", return_value=fake_app) as app_cls, patch.dict(
+                os.environ,
+                {"SLACK_BOT_TOKEN": "xoxb-test", "TAG_INSTANCE_HOME": str(home)},
+                clear=True,
+            ):
+                slack_socket_agent.create_app("codex", 60, set())
+            client = app_cls.call_args.kwargs["client"]
+            self.assertTrue(
+                any(
+                    isinstance(handler, slack_socket_agent._ReadOnlyIncompleteReadRetryHandler)
+                    for handler in client.retry_handlers
+                )
+            )
+
+            with patch.object(slack_socket_agent, "App", return_value=fake_app) as app_cls, patch.object(
+                slack_socket_agent.slack_identity,
+                "validate",
+                return_value={"bot_id": "B1", "user_id": "U1"},
+            ), patch.dict(
+                os.environ,
+                {
+                    "SLACK_BOT_TOKEN": "xoxb-test",
+                    "TAG_INSTANCE_HOME": str(home),
+                    "SLACK_ENTERPRISE_ID": "E123",
+                    "SLACK_TEAM_ID": "T123",
+                },
+                clear=True,
+            ):
+                slack_socket_agent.create_app("codex", 60, set())
+            enterprise_client = app_cls.call_args.kwargs["client"]
+            self.assertTrue(
+                any(
+                    isinstance(handler, slack_socket_agent._ReadOnlyIncompleteReadRetryHandler)
+                    for handler in enterprise_client.retry_handlers
+                )
+            )
 
 
 class RequestAttachmentSelectionTests(unittest.TestCase):

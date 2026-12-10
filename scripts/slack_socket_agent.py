@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import http.client
 import json
 import mimetypes
 import os
@@ -30,6 +31,8 @@ from slack_bolt import App
 from slack_bolt.response import BoltResponse
 from slack_bolt.authorization import AuthorizeResult
 from slack_sdk import WebClient
+from slack_sdk.http_retry import default_retry_handlers
+from slack_sdk.http_retry.builtin_handlers import ConnectionErrorRetryHandler
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 try:
@@ -565,6 +568,57 @@ def is_text_file(file: dict[str, Any]) -> bool:
     return mime_type.startswith("text/") or mime_type in TEXT_FILE_MIME_TYPES or file_type in TEXT_FILE_TYPES
 
 
+TRANSIENT_HTTP_READ_ERRORS = (
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+)
+HTTP_READ_MAX_ATTEMPTS = 3
+HTTP_READ_RETRY_DELAY_SECONDS = 0.25
+
+
+READ_ONLY_SLACK_METHODS = frozenset({
+    "auth.test",
+    "bots.info",
+    "conversations.history",
+    "conversations.info",
+    "conversations.replies",
+    "files.info",
+    "users.info",
+})
+
+
+class _ReadOnlyIncompleteReadRetryHandler(ConnectionErrorRetryHandler):
+    """Retry IncompleteRead only on idempotent read-only Slack API methods."""
+
+    def __init__(self, max_retry_count: int = HTTP_READ_MAX_ATTEMPTS - 1) -> None:
+        super().__init__(
+            max_retry_count=max_retry_count,
+            error_types=[http.client.IncompleteRead],
+        )
+
+    def _can_retry(
+        self,
+        *,
+        state: Any,
+        request: Any,
+        response: Any = None,
+        error: Exception | None = None,
+    ) -> bool:
+        method = urllib.parse.urlsplit(getattr(request, "url", "")).path.rsplit("/", 1)[-1]
+        if method not in READ_ONLY_SLACK_METHODS:
+            return False
+        return super()._can_retry(state=state, request=request, response=response, error=error)
+
+
+def slack_retry_handlers() -> list[Any]:
+    """Extend slack_sdk's defaults so truncated read-only HTTP responses also retry."""
+    return [
+        *default_retry_handlers(),
+        _ReadOnlyIncompleteReadRetryHandler(max_retry_count=HTTP_READ_MAX_ATTEMPTS - 1),
+    ]
+
+
 def download_file_bytes(
     url: str,
     token: str,
@@ -574,19 +628,26 @@ def download_file_bytes(
 ) -> bytes:
     """Download one private Slack file while enforcing the attachment size limit."""
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-    chunks: list[bytes] = []
-    total = 0
-    with urllib.request.urlopen(request, timeout=30) as response:
-        if expected_content_prefix:
-            content_type = response.headers.get_content_type()
-            if content_type and not content_type.startswith(expected_content_prefix):
-                raise ValueError(f"Slack returned {content_type}, not {expected_content_prefix.rstrip('/')}")
-        while chunk := response.read(1024 * 1024):
-            total += len(chunk)
-            if total > MAX_ATTACHMENT_BYTES:
-                raise AttachmentLimitError.for_file(attachment_label)
-            chunks.append(chunk)
-    return b"".join(chunks)
+    for attempt in range(1, HTTP_READ_MAX_ATTEMPTS + 1):
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                if expected_content_prefix:
+                    content_type = response.headers.get_content_type()
+                    if content_type and not content_type.startswith(expected_content_prefix):
+                        raise ValueError(f"Slack returned {content_type}, not {expected_content_prefix.rstrip('/')}")
+                while chunk := response.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > MAX_ATTACHMENT_BYTES:
+                        raise AttachmentLimitError.for_file(attachment_label)
+                    chunks.append(chunk)
+            return b"".join(chunks)
+        except TRANSIENT_HTTP_READ_ERRORS:
+            if attempt >= HTTP_READ_MAX_ATTEMPTS:
+                raise
+            time.sleep(HTTP_READ_RETRY_DELAY_SECONDS * attempt)
+    raise AssertionError("unreachable")
 
 
 def download_thread_images(
@@ -631,7 +692,7 @@ def download_thread_images(
             except AttachmentLimitError:
                 target.unlink(missing_ok=True)
                 raise
-            except (OSError, urllib.error.URLError, ValueError) as exc:
+            except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
                 target.unlink(missing_ok=True)
                 lines.append(f"[Could not retrieve Slack image {name}: {exc}]")
     return lines
@@ -683,7 +744,7 @@ def download_thread_text_files(
                     lines.append(f"[Slack text attachment was empty: {name}]")
             except AttachmentLimitError:
                 raise
-            except (OSError, UnicodeError, urllib.error.URLError, ValueError) as exc:
+            except (OSError, UnicodeError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
                 lines.append(f"[Could not retrieve Slack text attachment {name}: {exc}]")
     return lines
 
@@ -724,7 +785,7 @@ def download_thread_binary_files(
             except AttachmentLimitError:
                 target.unlink(missing_ok=True)
                 raise
-            except (OSError, urllib.error.URLError, ValueError) as exc:
+            except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
                 target.unlink(missing_ok=True)
                 lines.append(f"[Could not retrieve Slack file {name}: {exc}]")
     return lines
@@ -3737,10 +3798,11 @@ def create_app(
             return AuthorizeResult(enterprise_id=selected_enterprise, team_id=selected_team,
                 bot_token=token, bot_id=identity.get("bot_id"), bot_user_id=identity.get("user_id"))
 
-        app = App(client=WebClient(token=token, team_id=selected_team),
+        app = App(client=WebClient(token=token, team_id=selected_team, retry_handlers=slack_retry_handlers()),
                   authorize=authorize, before_authorize=workspace_boundary)
     else:
-        app = App(token=token, before_authorize=workspace_boundary)
+        app = App(client=WebClient(token=token, retry_handlers=slack_retry_handlers()),
+                  before_authorize=workspace_boundary)
     report_store = report_store or default_report_store()
     activity_store = activity_store or ActivityStore()
     if peers is None:

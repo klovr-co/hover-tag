@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +18,13 @@ API_URL = "https://slack.com/api/files.info"
 SLACK_FILE_HOSTS = {"files.slack.com"}
 MAX_FILE_BYTES = 15 * 1024 * 1024
 FILE_ID_RE = re.compile(r"^F[A-Z0-9]{2,}$")
+TRANSIENT_HTTP_READ_ERRORS = (
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+)
+HTTP_READ_MAX_ATTEMPTS = 3
+HTTP_READ_RETRY_DELAY_SECONDS = 0.25
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -81,18 +90,25 @@ def download(file_id: str, attachments_dir: Path) -> dict:
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or parts.hostname not in SLACK_FILE_HOSTS:
         raise RuntimeError("Slack did not return a downloadable file URL.")
-    chunks: list[bytes] = []
-    total = 0
-    with _OPENER.open(slack_request(url, token), timeout=30) as response:
-        while chunk := response.read(1024 * 1024):
-            total += len(chunk)
-            if total > MAX_FILE_BYTES:
-                raise RuntimeError("This file exceeds Tag's 15 MB attachment limit.")
-            chunks.append(chunk)
-    target = attachments_dir / safe_name(file, file_id)
-    target.write_bytes(b"".join(chunks))
-    return {"id": file_id, "name": file.get("name"), "mimetype": file.get("mimetype"),
-            "path": str(target), "bytes": total}
+    for attempt in range(1, HTTP_READ_MAX_ATTEMPTS + 1):
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            with _OPENER.open(slack_request(url, token), timeout=30) as response:
+                while chunk := response.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > MAX_FILE_BYTES:
+                        raise RuntimeError("This file exceeds Tag's 15 MB attachment limit.")
+                    chunks.append(chunk)
+            target = attachments_dir / safe_name(file, file_id)
+            target.write_bytes(b"".join(chunks))
+            return {"id": file_id, "name": file.get("name"), "mimetype": file.get("mimetype"),
+                    "path": str(target), "bytes": total}
+        except TRANSIENT_HTTP_READ_ERRORS:
+            if attempt >= HTTP_READ_MAX_ATTEMPTS:
+                raise
+            time.sleep(HTTP_READ_RETRY_DELAY_SECONDS * attempt)
+    raise AssertionError("unreachable")
 
 
 def main() -> int:
@@ -106,7 +122,7 @@ def main() -> int:
     for file_id in args.file_id:
         try:
             results.append({"ok": True, **download(file_id.strip(), args.attachments_dir)})
-        except (OSError, RuntimeError, ValueError, urllib.error.URLError) as exc:
+        except (OSError, RuntimeError, ValueError, urllib.error.URLError, http.client.HTTPException) as exc:
             results.append({"ok": False, "id": file_id, "error": str(exc)})
     print(json.dumps(results))
     return 0 if all(result["ok"] for result in results) else 1
